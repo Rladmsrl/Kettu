@@ -1113,8 +1113,8 @@ export interface AgentStatus {
   hidden: boolean // a default agent hidden from the agent menu
   disabled?: boolean // turned off in Settings: never starts; absent on older hosts
   color?: AgentColor // an added agent's dot on its mark; absent for a harness's default agent
-  // Whether Kettu handed this agent's harness an API key; null for a harness that takes none.
-  apiKey: { set: boolean; providers: boolean } | null
+  apiKey: { set: boolean; providers: boolean } | null // A key handed to the harness.
+  droidPlanKeySet?: boolean
   state: AgentState
   // From `initialize`, a binary agent's `--version`, or the `requires` program's (Pi's `pi`); for
   // Kettu's own install of a program that reports none, the release it installed.

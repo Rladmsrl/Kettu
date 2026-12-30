@@ -230,6 +230,7 @@ export type MainToHost =
       backupKey?: string
       // 模型服务商 API Key 映射（按服务商 ID 索引），仅驻留 agent-host 内存。
       providerKeys?: Record<string, string>
+      droidPlanKeys?: Record<string, string>
       // The addresses each of those keys was entered for; a key without them predates them.
       providerKeyAddresses?: Record<string, string[]>
       // 为 true 表示密钥保存在仅本人可读的明文文件中（如 daemon 模式）。
@@ -979,6 +980,8 @@ export type HostToMain =
       connectionId: string
       values: Record<string, string> | null
     }
+  // Uses the same write acknowledgement, but a separate encrypted store entry.
+  | { type: 'host:droid-plan-key'; callId: number; agentId: AgentId; value: string | null }
   // 保存或清除（null）某个模型服务商的 API Key；写盘并下发 host:market-keys 后以 provider-key-result 应答。
   | {
       type: 'host:provider-key'

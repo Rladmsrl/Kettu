@@ -12,6 +12,7 @@ import { readBody, type VendorUsage } from './common'
 
 /** Where a read looks for the harness's sign-in, and how it asks. */
 export interface SignInPlace {
+  droidPlanKey?: string
   env: Env
   home: string
   platform: Platform

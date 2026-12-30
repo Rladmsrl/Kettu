@@ -8633,6 +8633,7 @@ export class AgentManager {
     await this.detectAll()
     const wasRequired = slot.signIn === 'required'
     const checked = checkApiKey(input)
+    if (slot.def.id === 'droid') return this.setDroidPlanKey(slot, checked.key)
     if (slot.def.id === 'deepseek') {
       await writeDshKey(this.dshFolder(slot), checked.key)
     } else if (slot.def.id === 'codebuddy') {
@@ -8652,6 +8653,7 @@ export class AgentManager {
   async clearApiKey(agentId: AgentId): Promise<void> {
     const slot = this.registeredSlot(agentId)
     await this.detectAll()
+    if (slot.def.id === 'droid') return this.setDroidPlanKey(slot, null)
     if (slot.def.id === 'deepseek') await clearDshKey(this.dshFolder(slot))
     else if (slot.def.id === 'codebuddy') await clearCodebuddyKey(this.settingsFile(slot))
     else if (slot.def.id === 'glm') await clearGlmKey(this.glmCredentialsPath(slot))
@@ -8660,6 +8662,23 @@ export class AgentManager {
     slot.apiKey = false
     await this.credentialsChanged(slot)
     if (slot.def.id === 'glm') await this.readGlmSignIn(slot)
+  }
+
+  private async setDroidPlanKey(slot: Slot, value: string | null): Promise<void> {
+    const keys = this.deps.droidPlanKeys
+    if (!keys) throw invalidParams(t('agent.noApiKey', { agent: slot.def.name }))
+    await keys.store(slot.id, value)
+    this.clearOfficialLimits(slot)
+    this.emit(slot)
+    if (value) {
+      void Promise.resolve(slot.limitsRun)
+        .catch(() => {})
+        .then(() => {
+          if (keys.get(slot.id) === value)
+            return this.usageLimits.refreshLimits(slot.id, { force: true })
+        })
+        .catch(() => {})
+    }
   }
 
   async agentEnvChanged(agentId: AgentId): Promise<void> {
@@ -9611,6 +9630,9 @@ export class AgentManager {
       hidden: !slot.added && harnessSettings?.hidden === true,
       disabled,
       ...(color ? { color } : {}),
+      ...(slot.def.id === 'droid'
+        ? { droidPlanKeySet: !!this.deps.droidPlanKeys?.get(slot.id) }
+        : {}),
       apiKey:
         slot.def.id === 'deepseek' || slot.def.id === 'codebuddy' || slot.def.id === 'glm'
           ? { set: slot.apiKey, providers: false }

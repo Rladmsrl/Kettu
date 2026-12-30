@@ -203,6 +203,7 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
             message.providerKeys,
             message.providerKeysPlainText,
             message.providerKeyAddresses,
+            message.droidPlanKeys,
           ),
         )
         break

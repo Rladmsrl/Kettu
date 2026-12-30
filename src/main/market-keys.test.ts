@@ -136,6 +136,24 @@ async function load(
 const fileText = (): Promise<string> => readFile(marketKeysFile(dir), 'utf8')
 
 describe('the Marketplace key store', () => {
+  it('keeps Droid plan keys encrypted, outside provider keys and all agent environments', async () => {
+    const keys = await load()
+    await keys.setDroidPlanKey('droid', TOKEN)
+    expect(await fileText()).not.toContain(TOKEN)
+    const reopened = await load()
+    const push = reopened.contentsForHost()
+    expect(push.droidPlanKeys).toEqual({ droid: TOKEN })
+    expect(push.agentEnv).toEqual({})
+    expect(push.providerKeys).toBeUndefined()
+    await reopened.setDroidPlanKey('droid', null)
+    expect((await load()).contentsForHost().droidPlanKeys).toBeUndefined()
+  })
+  it('rejects cross-harness writes and plaintext fallback for plan keys', async () => {
+    const keys = await load({ cipher: NO_ENCRYPTION, plainTextAllowed: true })
+    await expect(keys.setDroidPlanKey('droid', TOKEN)).rejects.toThrow()
+    await expect(keys.setDroidPlanKey('codex', TOKEN)).rejects.toThrow()
+    expect(keys.contentsForHost().droidPlanKeys).toBeUndefined()
+  })
   it('keeps the backup key sealed, for good, once one is asked for', async () => {
     const keys = await load()
     expect(keys.contentsForHost().backupKey).toBeUndefined()

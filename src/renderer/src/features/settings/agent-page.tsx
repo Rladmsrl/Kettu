@@ -314,7 +314,9 @@ function AgentPageBody({ status }: { status: AgentStatus }) {
   const terminalSignIn = signInMethods.find((m) => m.type === 'terminal' && m.command)
   // Only what the agent reported: the group goes when none of its rows has anything to show.
   const accountLabel = status.account?.kind === 'none' ? '' : (status.account?.label ?? '')
+  const showDroidPlanKey = !remote && !wsl && status.harnessId === 'droid'
   const hasAccountRows =
+    showDroidPlanKey ||
     !!accountLabel ||
     !!status.account?.email ||
     !!status.apiKey ||
@@ -561,7 +563,7 @@ function AgentPageBody({ status }: { status: AgentStatus }) {
                       </span>
                     </RowFrame>
                   )}
-                  {status.apiKey && <ApiKeyRow status={status} />}
+                  {(status.apiKey || showDroidPlanKey) && <ApiKeyRow status={status} />}
                   {status.authMethods
                     .filter((method) => method.type === 'env')
                     .flatMap((method) =>

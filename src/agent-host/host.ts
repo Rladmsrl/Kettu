@@ -1,3 +1,4 @@
+import { DroidPlanKeys, loadProviderKeys } from './host/plan-keys'
 import { randomUUID as mcpId } from 'node:crypto'
 import { githubReferenceOf } from '@shared/git'
 import type { ProjectFolderLink, ProjectLinkTarget } from '@shared/files'
@@ -971,6 +972,9 @@ export class AgentHost {
   private botChannelSecretsLoaded = false
   private readonly botChannelSecretCalls = new Map<number, (error: string | null) => void>()
   private nextBotChannelSecretCall = 1
+  private readonly droidPlanKeys = new DroidPlanKeys((id, value) =>
+    this.askProviderKey({ agentId: id }, value),
+  )
   private readonly providerKeyCalls = new Map<number, (error: string | null) => void>()
   private nextProviderKeyCall = 1
   /** The Kettu account signed in on this host, null for none; webhook entries need one. */
@@ -3366,6 +3370,7 @@ export class AgentHost {
           ? this.agentProviders.launchEnv(agentId, withEnvKeys)
           : withEnvKeys
       },
+      droidPlanKeys: this.droidPlanKeys,
       envKeyIsSet: (agentId, variable) =>
         typeof this.agentEnvKeys[agentId]?.[variable] === 'string',
       isOfficialDisabled: (agentId) => this.agentProviders?.isOfficialDisabled(agentId) ?? false,
@@ -7822,30 +7827,16 @@ export class AgentHost {
     providerKeys?: unknown,
     providerKeysPlainText?: unknown,
     providerKeyAddresses?: unknown,
+    droidPlanKeys?: unknown,
   ): void {
     if (sealKey !== undefined) this.backupKey = backupKey(sealKey)
-    if (providerKeys !== undefined) {
-      const clean =
-        typeof providerKeys === 'object' && providerKeys !== null && !Array.isArray(providerKeys)
-          ? Object.fromEntries(
-              Object.entries(providerKeys).filter(
-                (entry): entry is [string, string] => typeof entry[1] === 'string',
-              ),
-            )
-          : {}
-      const addresses =
-        typeof providerKeyAddresses === 'object' && providerKeyAddresses !== null
-          ? Object.fromEntries(
-              Object.entries(providerKeyAddresses).filter(
-                (entry): entry is [string, string[]] =>
-                  Array.isArray(entry[1]) && entry[1].every((each) => typeof each === 'string'),
-              ),
-            )
-          : {}
-      this.providerLibrary.setSecretKeys(clean, providerKeysPlainText === true, addresses)
-    } else {
-      this.providerLibrary.setSecretKeys({}, false)
-    }
+    loadProviderKeys(
+      this.providerLibrary,
+      providerKeys,
+      providerKeysPlainText,
+      providerKeyAddresses,
+    )
+    this.droidPlanKeys.replace(droidPlanKeys)
     void this.agentProviders.refreshOpenCodeCache(true).catch(() => {})
     void this.agentProviders.refreshAddedCodexConfigs().catch(() => {})
     // Left out when there are none.
@@ -8759,20 +8750,24 @@ export class AgentHost {
 
   /** 将模型服务商 API Key 持久化到主进程或 daemon 的加密密钥库，传 null 时清除。 */
   private async askProviderKey(
-    providerId: string,
+    target: string | { agentId: AgentId },
     value: string | null,
     addresses?: readonly string[],
   ): Promise<void> {
     const callId = this.nextProviderKeyCall++
     const error = await new Promise<string | null>((resolve) => {
       this.providerKeyCalls.set(callId, resolve)
-      this.options.send({
-        type: 'host:provider-key',
-        callId,
-        providerId,
-        value,
-        ...(addresses ? { addresses: [...addresses] } : {}),
-      })
+      this.options.send(
+        typeof target !== 'string'
+          ? { type: 'host:droid-plan-key', agentId: target.agentId, value, callId }
+          : {
+              type: 'host:provider-key',
+              callId,
+              providerId: target,
+              value,
+              ...(addresses ? { addresses: [...addresses] } : {}),
+            },
+      )
     })
     if (error !== null) throw new HostError('unavailable', error)
   }

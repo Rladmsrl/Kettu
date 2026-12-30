@@ -419,6 +419,7 @@ import {
   agyRefreshFailureText,
   agyTransientNetworkText,
 } from './connection-errors'
+import { DroidModels } from './droid-models'
 import { DroidMetrics } from './droid-metrics'
 import { formatRpcErrorMessage } from './rpc-error'
 import { devecoSignedOut } from './deveco'
@@ -1123,6 +1124,7 @@ export class AcpConnection implements AgentConnection {
   /** Per-step timing and transcript metrics reader for Antigravity (agy) sessions. */
   private readonly agyMetrics: AgyMetrics | null = null
   /** Generic stream timing and token metrics tracker for all non-agy ACP harnesses. */
+  private readonly droidModels = new DroidModels()
   private readonly droidMetrics?: DroidMetrics
   private readonly acpMetrics: AcpMetrics | null = null
   /** Detects when agy finished replying and is idle waiting on background work. */
@@ -2174,6 +2176,7 @@ export class AcpConnection implements AgentConnection {
       }
       if (
         (this.cursor ||
+          this.droid ||
           this.devin ||
           this.agy ||
           this.hermes ||
@@ -3003,6 +3006,7 @@ export class AcpConnection implements AgentConnection {
     applySessionModelsMeta(mapped, meta)
     if (this.cursor) return normalizeCursorConfig(mapped, this.cursorBooleanSelects)
     if (this.agy) return sanitizeAgyModelChoices(mapped)
+    if (this.droid) return this.droidModels.decorate(mapped)
     if (this.devin) return nameDevinModels(mapped, this.devinEfforts)
     return mapped
   }
@@ -3219,7 +3223,12 @@ export class AcpConnection implements AgentConnection {
     const canForkAtMessage =
       session.fork != null &&
       (forksAtMessage(init.agentInfo) || acpDeclaresForkAtMessage(session.fork, caps._meta))
+    if (this.droid)
+      await this.droidModels.initialize(caps._meta, (cancellationSignal) =>
+        this.connection.agent.request<unknown>('_factory/models/list', {}, { cancellationSignal }),
+      )
     const initialConfig = initModelConfig(init._meta, this.hooks.agentId)
+    if (this.droid && initialConfig) this.droidModels.decorate(initialConfig)
     const result: AgentInit = {
       protocolVersion: init.protocolVersion,
       name: init.agentInfo?.title ?? init.agentInfo?.name ?? null,
@@ -3241,6 +3250,7 @@ export class AcpConnection implements AgentConnection {
         // `_session/steering`, an extension advertised in the response's own `_meta`; agy takes a
         // prompt into the running turn instead.
         steering:
+          this.droidModels.promptWhileRunning ||
           (init._meta as { steering?: { supported?: unknown } } | null | undefined)?.steering
             ?.supported === true ||
           (this.agy && steersAgy(init.agentInfo?.version ?? null)),
@@ -4776,7 +4786,7 @@ export class AcpConnection implements AgentConnection {
         let attempt: ChainAnswer
         try {
           const sent = this.sendPrompt(sessionId, nextPrompt)
-          if (this.agy && steersAgy(this.version)) {
+          if (this.droidModels.promptWhileRunning || (this.agy && steersAgy(this.version))) {
             const chain = new PromptChain(sent)
             this.chains.set(sessionId, chain)
             try {
@@ -5977,7 +5987,7 @@ export class AcpConnection implements AgentConnection {
     sessionId: string,
     prompt: readonly PromptBlock[],
   ): Promise<'injected' | 'promptRequired'> {
-    if (this.agy && steersAgy(this.version)) {
+    if (this.droidModels.promptWhileRunning || (this.agy && steersAgy(this.version))) {
       // Wait for an in-flight pre-prompt setup on this session to hand off synchronously to
       // `this.chains` instead of returning `promptRequired` during the config/metrics gap.
       const pending = this.pendingPrompts.get(sessionId)
@@ -5987,6 +5997,7 @@ export class AcpConnection implements AgentConnection {
       // agy takes the message as a prompt of its own, which ends the one before it.
       const chain = this.chains.get(sessionId)
       if (!chain) return 'promptRequired'
+      if (this.droid) return chain.steer(() => this.sendPrompt(sessionId, prompt))
       this.flushAgySuggestionBoundary(sessionId, this.targets.get(sessionId), false)
       const before = this.agyWait?.generationOf(sessionId)
       const outcome = await chain.steer(() => this.sendPrompt(sessionId, prompt))

@@ -2920,7 +2920,7 @@
     "refusedAccount": "{{vendor}} 拒绝了读取账号的请求",
     "noApiKeyUsage": "用 API key 登录时，暂时读不到 {{vendor}} 的用量",
     "otherServer": "{{vendor}} 登录的服务器 Kettu 读不了",
-    "noFactoryKey": "{{vendor}} 没有可用来读取套餐的 FACTORY_API_KEY",
+    "noFactoryKey": "请在 {{vendor}} 设置中添加套餐用量密钥，或设置 FACTORY_API_KEY 以查询套餐额度。",
     "storedUnreadable": "读不了已保存的登录",
     "endpointNotListed": "{{vendor}} 的用量地址不在 Kettu 允许访问的名单里",
     "unreachable": "连不上 {{vendor}}",

@@ -927,9 +927,13 @@ export class UsageLimits {
       return
     const now = Date.now()
     const epoch = slot.accountEpoch
+    const currentKey = () =>
+      slot.def.id === 'droid' ? this.host.deps.droidPlanKeys?.get(slot.id) : undefined
+    const planKey = currentKey()
     let usage: VendorUsage
     try {
       usage = await reader.read({
+        ...(planKey ? { droidPlanKey: planKey } : {}),
         env: this.host.deps.env.agentEnv(slot.id),
         fetch: this.host.network().fetchFor(slot.id),
         home: this.host.deps.homeDir ?? os.homedir(),
@@ -944,7 +948,7 @@ export class UsageLimits {
           : {}),
       })
     } catch (error) {
-      if (readForOther(slot, epoch)) return
+      if (readForOther(slot, epoch) || currentKey() !== planKey) return
       if (awaitsRun(slot, error, now)) return this.host.emit(slot)
       if (error instanceof KeychainRefused) {
         throw new HostError('agent_error', t('agent.keychainRefused', { agent: slot.name }))
@@ -957,7 +961,7 @@ export class UsageLimits {
       }
       throw this.limitsError(slot, error)
     }
-    if (readForOther(slot, epoch)) return
+    if (readForOther(slot, epoch) || currentKey() !== planKey) return
     this.applyVendorUsage(slot, usage, now)
   }
 

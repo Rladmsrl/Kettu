@@ -28132,7 +28132,12 @@ export class SessionManager {
     ids: string[]
   }> {
     const store = this.deps.attachments
-    const prompt = this.deps.agents.status(live.record.agentId).capabilities.prompt
+    const supported = this.deps.agents.status(live.record.agentId).capabilities.prompt
+    const model = live.thread.session.config.find((o) => o.category === 'model')
+    const prompt =
+      supported?.image && model?.choices?.find((c) => c.value === model.value)?.noImageSupport
+        ? { ...supported, image: false }
+        : supported
     const wire: PromptBlock[] = []
     const shown: UserContent[] = []
     const written: UserContent[] = []

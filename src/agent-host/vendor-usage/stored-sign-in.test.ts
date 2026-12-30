@@ -10,6 +10,7 @@ import {
   readCodebuddyUsage,
   resolveCodebuddyOrigin,
 } from './codebuddy'
+import { readFactoryLimits } from './droid'
 import { readClineUsage } from './cline'
 import { codebuddyCredentialFile, codebuddyLogoutMarkerFile } from '../codebuddy/credentials'
 import { parseCursorAbout, parseDpapiEnvelope, readCursorUsage, type CursorPlace } from './cursor'
@@ -35,6 +36,21 @@ function reply(body: string, status = 200): typeof globalThis.fetch {
 }
 
 describe('askVendor', () => {
+  it('keeps the Factory plan key scoped to billing, leaving the CLI environment intact', async () => {
+    const fetch = reply('{"limits":{"standard":{"weekly":{"usedPercent":12}}}}')
+    const env = { FACTORY_API_KEY: 'session-key' }
+    const request = { ...place(fetch), env }
+    await readFactoryLimits({ ...request, droidPlanKey: SECRET })
+    await readFactoryLimits(request)
+    expect(env.FACTORY_API_KEY).toBe('session-key')
+    for (const [index, key] of [SECRET, env.FACTORY_API_KEY].entries()) {
+      const [url, init] = vi.mocked(fetch).mock.calls[index]!
+      expect(url).toBe('https://api.factory.ai/api/billing/limits')
+      expect(init?.redirect).toBe('error')
+      expect(init?.headers).toMatchObject({ authorization: 'Bearer ' + key })
+    }
+  })
+
   it('refuses an origin that is not listed before sending anything', async () => {
     const fetch = reply('{}')
     for (const url of ['https://evil.example/usage', 'http://api.vendor.test/usage', 'not a url']) {

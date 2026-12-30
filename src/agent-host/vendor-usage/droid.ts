@@ -1,6 +1,6 @@
 // Factory Droid's plan usage, as Droid's /status asks `/api/billing/limits` (0.251.0): the
-// standard 5-hour, weekly and monthly windows and the extra usage balance. Only a key in
-// `FACTORY_API_KEY` is used; Droid's own sign-in is encrypted or in the system keychain.
+// standard 5-hour, weekly and monthly windows and the extra usage balance. Prefer a dedicated
+// plan key and leave Droid's own encrypted sign-in alone.
 // Follows Magpie, https://github.com/yetone/magpie/blob/3b643f3/internal/provider/factory_usage.go
 // Copyright (c) 2026 yetone. MIT License.
 
@@ -41,7 +41,7 @@ export function parseFactoryLimits(value: unknown, now: number): VendorUsage | n
 }
 
 export async function readFactoryLimits(place: SignInPlace): Promise<VendorUsage> {
-  const key = variable(place, 'FACTORY_API_KEY')
+  const key = place.droidPlanKey ?? variable(place, 'FACTORY_API_KEY')
   if (!key) throw new UsageReadError(t('usageRead.noFactoryKey', { vendor: VENDOR }))
   const reply = await askVendor(
     {

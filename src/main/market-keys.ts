@@ -6,6 +6,7 @@ import type { McpInstallEntry } from '@shared/mcp-discovery'
 // the agent host only: a client learns which inputs are set, never what they hold, and nothing of
 // a sign-in.
 
+import { harnessOf, isAgentId } from '@shared/agents'
 import { randomBytes } from 'node:crypto'
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -43,6 +44,8 @@ export interface MarketKeysPush {
   backupKey?: string
   /** Model provider API keys by provider id, left out with none; agent host memory only. */
   providerKeys?: Record<string, string>
+  /** Desktop-only plan lookups. Not provider credentials or child process variables. */
+  droidPlanKeys?: Record<string, string>
   /** The addresses each provider key was entered for; one without an entry predates them. */
   providerKeyAddresses?: Record<string, string[]>
   /** True when provider keys are stored in an unencrypted owner-only file (e.g. daemon). */
@@ -100,6 +103,7 @@ interface Contents {
   botWebhookSecrets: Map<string, string>
   botChannelSecrets: Keys
   backupKey: string | null
+  droidPlanKeys: Map<string, string>
   providerKeys: Map<string, string>
   providerKeyAddresses: Map<string, string[]>
 }
@@ -199,6 +203,25 @@ function parseWebhookSecrets(raw: unknown): Map<string, string> | null {
   return secrets
 }
 
+function parsePlanKeys(raw: unknown): Map<string, string> | null {
+  if (raw === undefined) return new Map()
+  if (!isRecord(raw) || Object.keys(raw).length > MAX_MARKET_SERVERS) return null
+  const keys = new Map<string, string>()
+  for (const [id, value] of Object.entries(raw)) {
+    if (
+      !isAgentId(id) ||
+      harnessOf(id) !== 'droid' ||
+      typeof value !== 'string' ||
+      !value ||
+      value.length > 4096 ||
+      /[\s\0]/.test(value)
+    )
+      return null
+    keys.set(id, value)
+  }
+  return keys
+}
+
 function parseProviderKeys(raw: unknown): Map<string, string> | null {
   if (!isRecord(raw)) return null
   const entries = Object.entries(raw)
@@ -267,6 +290,7 @@ function parseContents(raw: unknown, version: 1 | 2 | 3): Contents | null {
         botWebhookSecrets: new Map(),
         botChannelSecrets: new Map(),
         backupKey: null,
+        droidPlanKeys: new Map(),
         providerKeys: new Map(),
         providerKeyAddresses: new Map(),
       }
@@ -286,6 +310,7 @@ function parseContents(raw: unknown, version: 1 | 2 | 3): Contents | null {
   // Added within version 3 as well: 32 bytes in base64.
   const backupKey = raw.backupKey === undefined ? null : raw.backupKey
   if (backupKey !== null && !isBackupKey(backupKey)) return null
+  const droidPlanKeys = parsePlanKeys(raw.droidPlanKeys)
   const providerKeys =
     raw.providerKeys === undefined ? new Map() : parseProviderKeys(raw.providerKeys)
   return (
@@ -295,7 +320,9 @@ function parseContents(raw: unknown, version: 1 | 2 | 3): Contents | null {
     pluginSecrets &&
     botWebhookSecrets &&
     botChannelSecrets &&
+    droidPlanKeys &&
     providerKeys && {
+      droidPlanKeys,
       keys,
       oauth,
       agentEnv,
@@ -324,6 +351,7 @@ function contentsObject({
   botChannelSecrets,
   backupKey,
   providerKeys,
+  droidPlanKeys,
   providerKeyAddresses,
 }: Contents): MarketKeysPush {
   return {
@@ -336,6 +364,7 @@ function contentsObject({
       : {}),
     ...(botChannelSecrets.size > 0 ? { botChannelSecrets: toObject(botChannelSecrets) } : {}),
     ...(backupKey ? { backupKey } : {}),
+    ...(droidPlanKeys.size > 0 ? { droidPlanKeys: Object.fromEntries(droidPlanKeys) } : {}),
     ...(providerKeys.size > 0 ? { providerKeys: Object.fromEntries(providerKeys) } : {}),
     ...(providerKeyAddresses.size > 0
       ? { providerKeyAddresses: Object.fromEntries(providerKeyAddresses) }
@@ -367,6 +396,7 @@ function pruned(
     botWebhookSecrets,
     botChannelSecrets,
     backupKey,
+    droidPlanKeys,
     providerKeys,
     providerKeyAddresses,
   }: Contents,
@@ -380,6 +410,7 @@ function pruned(
     botWebhookSecrets,
     botChannelSecrets,
     backupKey,
+    droidPlanKeys,
     providerKeys,
     providerKeyAddresses,
   }
@@ -510,6 +541,7 @@ export class MarketKeys {
       botWebhookSecrets: new Map(),
       botChannelSecrets: new Map(),
       backupKey: null,
+      droidPlanKeys: new Map(),
       providerKeys: new Map(),
       providerKeyAddresses: new Map(),
     }
@@ -797,9 +829,26 @@ export class MarketKeys {
     })
   }
 
+  /** Never allow a quota key to fall back to an owner-readable plaintext file. */
+  async setDroidPlanKey(agentId: unknown, value: unknown): Promise<void> {
+    if (!isAgentId(agentId) || harnessOf(agentId) !== 'droid') throw invalid('Not a Droid agent')
+    await this.run(async () => {
+      if (this.readOnly) throw new MarketKeysError('unavailable', readOnlyText(this.readOnly))
+      const droidPlanKeys = new Map(this.contents.droidPlanKeys)
+      if (value === null) droidPlanKeys.delete(agentId)
+      else {
+        if (typeof value !== 'string') throw invalid('Invalid plan key')
+        droidPlanKeys.set(agentId, value.trim())
+        if (!parsePlanKeys(Object.fromEntries(droidPlanKeys))) throw invalid('Invalid plan key')
+      }
+      await this.commit({ ...this.contents, droidPlanKeys }, true)
+    })
+  }
+
   /** Everything the agent host is sent: the values, and every OAuth sign-in. */
   contentsForHost(): MarketKeysPush {
     const out = contentsObject(this.contents)
+    if (this.storedPlainText || this.options.cipher.plainText()) delete out.droidPlanKeys
     if (this.contents.providerKeys.size > 0 && this.storedPlainText) {
       out.providerKeysPlainText = true
     }
@@ -1103,6 +1152,7 @@ export class MarketKeys {
         botWebhookSecrets,
         botChannelSecrets,
         backupKey: this.contents.backupKey,
+        droidPlanKeys: this.contents.droidPlanKeys,
         providerKeys,
         providerKeyAddresses,
       }
@@ -1203,12 +1253,16 @@ export class MarketKeys {
       contents.botWebhookSecrets.size === 0 &&
       contents.botChannelSecrets.size === 0 &&
       contents.backupKey === null &&
+      contents.droidPlanKeys.size === 0 &&
       contents.providerKeys.size === 0
     ) {
       await rm(file, { force: true })
       return
     }
     const encrypted = await cipher.available()
+    if (contents.droidPlanKeys.size && (!encrypted || cipher.plainText())) {
+      throw new MarketKeysError('unavailable', t('marketKeys.cannotEncrypt'))
+    }
     if (!encrypted && !plainTextAllowed) {
       throw new MarketKeysError('unavailable', t('marketKeys.cannotEncrypt'))
     }

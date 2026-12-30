@@ -227,6 +227,7 @@ import {
   agyRefreshFailureText,
   agyTransientNetworkText,
 } from '../connection-errors'
+import { DroidModels } from '../droid-models'
 import { DroidMetrics } from '../droid-metrics'
 import { formatRpcErrorMessage } from '../rpc-error'
 import { DELEGATED_SIGN_IN, delegatedSignInStart, requestUrlElicitation } from '../sign-in'
@@ -556,6 +557,7 @@ export class AcpV2Connection implements AgentConnection {
   private readonly terminals = new V2TerminalTracker()
   private readonly gooseCalls = new Map<string, { tokens: TokenTotals | null; ids: Set<string> }>()
   private readonly cancelTraces = new Map<string, AcpV2CancelTrace>()
+  private readonly droidModels = new DroidModels()
   private readonly droidMetrics?: DroidMetrics
   private readonly acpMetrics: AcpMetrics
   private readonly unprompted = new Set<string>()
@@ -1054,6 +1056,7 @@ export class AcpV2Connection implements AgentConnection {
     const mapped = mapV2Config(options)
     if (this.cursor) return normalizeCursorConfig(mapped, this.cursorBooleanSelects)
     if (this.agy) return sanitizeAgyModelChoices(mapped)
+    if (this.droid) return this.droidModels.decorate(mapped)
     if (this.devin) return nameDevinModels(mapped, this.devinEfforts)
     return mapped
   }
@@ -2255,7 +2258,12 @@ export class AcpV2Connection implements AgentConnection {
       session?.fork != null &&
       (forksAtMessage(init.info) ||
         acpDeclaresForkAtMessage(session.fork, (caps as { _meta?: unknown })._meta ?? init._meta))
+    if (this.droid)
+      await this.droidModels.initialize(caps._meta, (cancellationSignal) =>
+        this.connection.agent.request<unknown>('_factory/models/list', {}, { cancellationSignal }),
+      )
     const initialConfig = initModelConfig(init._meta, this.hooks.agentId)
+    if (this.droid && initialConfig) this.droidModels.decorate(initialConfig)
     const result: AgentInit = {
       protocolVersion: init.protocolVersion,
       name: init.info.title ?? init.info.name ?? null,
@@ -2276,6 +2284,7 @@ export class AcpV2Connection implements AgentConnection {
         logout: this.hasAuthMethods,
         authStatus: caps.auth?.status != null,
         steering:
+          this.droidModels.promptWhileRunning ||
           (init._meta as { steering?: { supported?: unknown } } | null | undefined)?.steering
             ?.supported === true,
         additionalDirectories: this.supportsAdditionalDirectories,

@@ -37,6 +37,8 @@ export interface ConfigOption {
     contextWindow?: number
     /** That gateway began to list it within the last week. */
     isNew?: true
+    /** This model explicitly opts out of inline images, even when the harness accepts them. */
+    noImageSupport?: true
   }[]
   idleOnly?: boolean // can change only while no turn runs
   /** True when the option is fixed for the rest of this session (such as a started DSH agent preset). */

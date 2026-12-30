@@ -2840,6 +2840,14 @@ export class Hosts {
           ).then((error) => this.agent.post({ type: 'bot-channel-secret-result', callId, error }))
         }
         break
+      case 'host:droid-plan-key':
+        if (Number.isSafeInteger(message.callId))
+          this.agent.post({
+            type: 'provider-key-result',
+            callId: message.callId,
+            error: 'Droid plan keys require encrypted desktop storage.',
+          })
+        break
       case 'host:provider-key':
         if (Number.isSafeInteger(message.callId)) {
           const { callId } = message

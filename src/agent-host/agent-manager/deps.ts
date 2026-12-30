@@ -364,6 +364,10 @@ export interface AgentManagerDeps extends DriverOverrides {
   rememberManifest?(file: HarnessManifestFile): void
   /** The environment the agent's own process starts with, from the one it would have. */
   launchEnv?(agentId: AgentId, env: Env): Env
+  droidPlanKeys?: {
+    get(id: AgentId): string | undefined
+    store(id: AgentId, key: string | null): Promise<void>
+  }
   envKeyIsSet?(agentId: AgentId, variable: string): boolean
   /** True when the agent's official/native source is disabled so background plan limit polls skip it. */
   isOfficialDisabled?(agentId: AgentId): boolean

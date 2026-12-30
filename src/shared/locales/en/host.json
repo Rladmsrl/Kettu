@@ -2942,7 +2942,7 @@
     "refusedAccount": "{{vendor}} refused the account read",
     "noApiKeyUsage": "{{vendor}}'s usage is not read for an API key sign-in yet",
     "otherServer": "{{vendor}} signs in to a server Kettu does not read",
-    "noFactoryKey": "{{vendor}} has no FACTORY_API_KEY to read the plan with",
+    "noFactoryKey": "Add a plan usage key in {{vendor}} settings or set FACTORY_API_KEY to read plan limits.",
     "storedUnreadable": "The stored sign-in could not be read",
     "endpointNotListed": "{{vendor}}'s usage endpoint is not listed",
     "unreachable": "{{vendor}} could not be reached",

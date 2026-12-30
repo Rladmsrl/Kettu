@@ -51,11 +51,13 @@ export function ApiKeyFields({
       />
       <p className="kettu-sd__hint">
         {t(
-          status.harnessId === 'codebuddy'
-            ? 'agents.key.noteCodebuddy'
-            : status.harnessId === 'glm'
-              ? 'agents.key.noteGlm'
-              : 'agents.key.noteDeepSeek',
+          status.harnessId === 'droid'
+            ? 'agents.key.noteDroid'
+            : status.harnessId === 'codebuddy'
+              ? 'agents.key.noteCodebuddy'
+              : status.harnessId === 'glm'
+                ? 'agents.key.noteGlm'
+                : 'agents.key.noteDeepSeek',
           { command: status.cli?.command ?? '' },
         )}
       </p>
@@ -69,27 +71,30 @@ export function ApiKeyRow({ status }: { status: AgentStatus }) {
   const { t } = useTranslation('settings')
   const [open, setOpen] = useState(false)
   const [act, busy, error] = useAction()
-  const set = !!status.apiKey?.set
+  const droid = status.harnessId === 'droid'
+  const set = droid ? status.droidPlanKeySet === true : !!status.apiKey?.set
   return (
     <RowFrame
       id="api-key"
       text={
         <RowText
-          name={t('agents.key.row')}
+          name={t(droid ? 'agents.key.droidPlan' : 'agents.key.row')}
           description={
-            set
-              ? t('agents.key.set', { name: status.harnessName })
-              : t(
-                  status.apiKey?.providers
-                    ? 'agents.key.notSet'
-                    : status.harnessId === 'deepseek'
-                      ? 'agents.key.notSetDeepSeek'
-                      : status.harnessId === 'codebuddy'
-                        ? 'agents.key.notSetCodebuddy'
-                        : status.harnessId === 'glm'
-                          ? 'agents.key.notSetGlm'
-                          : 'agents.key.notSetOpenAi',
-                )
+            droid
+              ? t(set ? 'agents.key.droidSaved' : 'agents.key.noteDroid')
+              : set
+                ? t('agents.key.set', { name: status.harnessName })
+                : t(
+                    status.apiKey?.providers
+                      ? 'agents.key.notSet'
+                      : status.harnessId === 'deepseek'
+                        ? 'agents.key.notSetDeepSeek'
+                        : status.harnessId === 'codebuddy'
+                          ? 'agents.key.notSetCodebuddy'
+                          : status.harnessId === 'glm'
+                            ? 'agents.key.notSetGlm'
+                            : 'agents.key.notSetOpenAi',
+                  )
           }
         />
       }
@@ -142,8 +147,10 @@ function ApiKeyDialog({
         agentId: status.id,
         key: value.key.trim(),
       })
-      clearFirstRead(hostId, status.id)
-      void readFirstOptions(hostId, status.id, true)
+      if (status.harnessId !== 'droid') {
+        clearFirstRead(hostId, status.id)
+        void readFirstOptions(hostId, status.id, true)
+      }
       close()
     } catch (e) {
       setError(errorMessage(e))
@@ -159,8 +166,13 @@ function ApiKeyDialog({
     >
       <SettingsDialogContent>
         <form className="contents" onSubmit={(event) => void submit(event)}>
-          <SettingsDialogHeader title={t('agents.key.title', { name: status.name })}>
-            {status.isDefault &&
+          <SettingsDialogHeader
+            title={t(status.harnessId === 'droid' ? 'agents.key.droidPlan' : 'agents.key.title', {
+              name: status.name,
+            })}
+          >
+            {status.harnessId !== 'droid' &&
+              status.isDefault &&
               (status.cli?.command
                 ? t('agents.key.defaultWarning', {
                     name: status.harnessName,

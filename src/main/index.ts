@@ -1593,6 +1593,11 @@ async function start(): Promise<void> {
         () => null,
         (error: unknown) => (error as Error).message,
       ),
+    droidPlanKey: (agentId, value) =>
+      marketKeys.setDroidPlanKey(agentId, value).then(
+        () => null,
+        (error: unknown) => (error as Error).message,
+      ),
     providerKey: (providerId, value, addresses) =>
       marketKeys.setProviderKey(providerId, value, addresses).then(
         () => null,
