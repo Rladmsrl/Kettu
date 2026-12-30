@@ -9,6 +9,7 @@ import { codexReader } from './codex'
 import { copilotReader } from './copilot'
 import { deepseekReader } from './deepseek'
 import { devinReader } from './devin'
+import { droidReader } from './droid'
 import { geminiReader } from './gemini'
 import { gooseReader } from './goose'
 import { grokReader } from './grok'
@@ -48,4 +49,5 @@ export const LOG_READERS: readonly LogReader[] = [
   hermesReader,
   mistralVibeReader,
   devinReader,
+  droidReader,
 ]

@@ -87,6 +87,8 @@ export interface SessionTotals {
 
 /** How far a log file, or a reader's database, has been read. */
 export interface FileCursor {
+  /** Transient: replace these log rows atomically when a cumulative balance becomes detailed rows. */
+  replaceLogPrefix?: string
   /** The file's path, or a name that survives the file moving (Codex rollouts). */
   id: string
   agentId: AgentId

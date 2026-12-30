@@ -444,10 +444,11 @@ export function configLocations(
       ]
     }
     case 'droid': {
-      const folder = p.join(home, '.factory')
+      const root = variable('FACTORY_HOME_OVERRIDE')
+      const folder = p.join(root ?? home, '.factory')
       return layout(
         folder,
-        null,
+        root ? 'FACTORY_HOME_OVERRIDE' : null,
         { id: 'settings', candidates: [p.join(folder, 'settings.json')], env: null },
         'AGENTS.md',
       )

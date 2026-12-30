@@ -814,6 +814,9 @@ function prepareAll(db: DatabaseSync) {
   return {
     cursor,
     row: sql('SELECT * FROM usage WHERE key = ?'),
+    logRange: sql(
+      "SELECT * FROM usage WHERE key >= ? AND key < ? AND source = 'log' AND agent_id = ?",
+    ),
     insertRow: sql(`
       INSERT INTO usage (key, source, agent_id, session_id, project, model, at, input, output,
         reasoning, cache_read, cache_write, cache_write_1h, turn, cost, model_turn, usage_unknown)
@@ -1254,6 +1257,15 @@ export class UsageDb {
     return this.guard((sql, db) => {
       let changed = 0
       this.transaction(db, () => {
+        const prefix = cursor?.replaceLogPrefix
+        if (cursor && prefix?.endsWith(':')) {
+          // The next ASCII character bounds this exact prefix in the primary-key index.
+          const end = prefix.slice(0, -1) + ';'
+          for (const stored of sql.logRange.all(prefix, end, cursor.agentId)) {
+            this.remove(sql, fromRow(stored))
+            changed++
+          }
+        }
         if (totals) this.writeTotals(sql, totals)
         for (const row of rows) {
           this.ensureModelPrice(sql, row.model)
