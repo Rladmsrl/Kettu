@@ -88,3 +88,18 @@ export function droidUsage(value: unknown, fallback = ''): DroidUsage | null {
   }
   return { tokens: tokens ?? combined, models, calls }
 }
+
+// Droid also writes tool results, hooks and hidden instructions with the user role.
+export function isDroidPrompt(value: unknown): boolean {
+  const message = object(value)
+  if (message?.role !== 'user' || message.hookEventName) return false
+  // A model-only instruction can carry the same interactionMode as the real prompt.
+  if (
+    message.visibility === 'llm_only' ||
+    message.visibility === 'user_only' ||
+    message.visibility === 'hidden'
+  )
+    return false
+  const content = message.content
+  return !Array.isArray(content) || content.some((part) => object(part)?.type !== 'tool_result')
+}

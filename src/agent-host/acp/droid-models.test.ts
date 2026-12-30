@@ -108,3 +108,24 @@ it('sends follow-ups to the same running ACP prompt only when Droid opts in', as
     connection.close()
   }
 })
+
+it('does not offer incompatible reasoning levels when ACP and the catalog have no common effort', async () => {
+  const models = new DroidModels()
+  await models.initialize({ factory: { modelsList: true } }, async () => ({
+    models: [{ id: 'a', supportedReasoningEfforts: ['medium'] }],
+  }))
+  const effort = models.decorate(options()).find((o) => o.category === 'thought_level')
+  expect(effort?.choices?.map((c) => c.value) ?? []).toEqual([])
+})
+
+it('distinguishes missing reasoning metadata from a model with no reasoning levels', async () => {
+  const models = new DroidModels()
+  await models.initialize({ factory: { modelsList: true } }, async () => ({
+    models: [{ id: 'a' }, { id: 'b', supportedReasoningEfforts: [] }],
+  }))
+  expect(models.decorate(options())).toEqual(options())
+  const switched = options()
+  switched[0]!.value = 'b'
+  models.decorate(switched)
+  expect(switched.some((o) => o.category === 'thought_level')).toBe(false)
+})

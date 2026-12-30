@@ -167,3 +167,146 @@ describe('Droid usage', () => {
     ).toEqual(['D:\\state\\.factory\\sessions'])
   })
 })
+
+it('keeps daily snapshot increments when late figures replace the newer balance', async () => {
+  const f = fixture()
+  const file = f.write('daily', { model: 'm', tokenUsage: usage(500, 100) })
+  const append = (row: unknown) => appendFileSync(file + '.jsonl', JSON.stringify(row) + '\n')
+  const check = async () => {
+    await droidReader.scan(f.ctx)
+    expect(
+      [2, 3].map(
+        (day) =>
+          f.db.totals(Date.UTC(2026, 11, day), Date.UTC(2026, 11, day + 1), { droid: 'log' })[0]
+            ?.input,
+      ),
+    ).toEqual([500, 10])
+  }
+  append({ type: 'message', timestamp: '2026-12-02T04:00:00Z' })
+  await droidReader.scan(f.ctx)
+  append({ type: 'message', timestamp: '2026-12-03T04:00:00Z' })
+  writeFileSync(
+    file + '.settings.json',
+    JSON.stringify({
+      model: 'm',
+      tokenUsage: { ...usage(510, 105), cacheReadTokens: 14, cacheCreationTokens: 10 },
+    }),
+  )
+  await check()
+  append({
+    type: 'agent_turn_figures',
+    turnId: 'last',
+    figures: { tokenUsage: { byModel: { m: usage(10, 5) } } },
+  })
+  await check()
+  await check()
+})
+
+it.each([false, true])(
+  'keeps the first day’s usage when a later message arrives (new detailed turn: %s)',
+  async (detailed) => {
+    const f = fixture()
+    const file = f.write('again', { model: 'm', tokenUsage: usage(500, 100) })
+    const append = (day: string) =>
+      appendFileSync(
+        file + '.jsonl',
+        JSON.stringify({
+          type: 'message',
+          timestamp: day + 'T04:00:00Z',
+          message: { role: 'user' },
+        }) + '\n',
+      )
+    const inputs = (day: number) =>
+      f.db.totals(Date.UTC(2026, 11, day), Date.UTC(2026, 11, day + 1), { droid: 'log' })[0]
+        ?.input ?? 0
+    append('2026-12-02')
+    await droidReader.scan(f.ctx)
+    expect(inputs(2)).toBe(500)
+    append('2026-12-03')
+    if (detailed) {
+      appendFileSync(
+        file + '.jsonl',
+        JSON.stringify({
+          type: 'agent_turn_figures',
+          turnId: 'later',
+          figures: { tokenUsage: { byModel: { m: usage(10, 5) } } },
+        }) + '\n',
+      )
+      writeFileSync(
+        file + '.settings.json',
+        JSON.stringify({
+          model: 'm',
+          tokenUsage: { ...usage(510, 105), cacheReadTokens: 14, cacheCreationTokens: 10 },
+        }),
+      )
+    }
+    await droidReader.scan(f.ctx)
+    expect(f.totals()?.input).toBe(detailed ? 510 : 500)
+    expect([inputs(2), inputs(3)]).toEqual([500, detailed ? 10 : 0])
+  },
+)
+
+it('reconciles a delayed turn against the day of its own user message', async () => {
+  const f = fixture()
+  const file = f.write('delayed', { model: 'm', tokenUsage: usage(500, 100) })
+  const append = (row: unknown) => appendFileSync(file + '.jsonl', JSON.stringify(row) + '\n')
+  append({
+    type: 'message',
+    id: 'first',
+    timestamp: '2026-12-02T04:00:00Z',
+    message: { role: 'user' },
+  })
+  await droidReader.scan(f.ctx)
+  append({
+    type: 'message',
+    id: 'second',
+    timestamp: '2026-12-03T04:00:00Z',
+    message: { role: 'user' },
+  })
+  writeFileSync(
+    file + '.settings.json',
+    JSON.stringify({
+      model: 'm',
+      tokenUsage: { ...usage(510, 105), cacheReadTokens: 14, cacheCreationTokens: 10 },
+    }),
+  )
+  await droidReader.scan(f.ctx)
+  append({
+    type: 'agent_turn_figures',
+    turnId: 'first',
+    figures: { tokenUsage: { byModel: { m: usage(500, 100) } } },
+  })
+  await droidReader.scan(f.ctx)
+  expect(
+    [2, 3].map(
+      (day) =>
+        f.db.totals(Date.UTC(2026, 11, day), Date.UTC(2026, 11, day + 1), { droid: 'log' })[0]
+          ?.input,
+    ),
+  ).toEqual([500, 10])
+})
+
+it('does not transfer the previous day’s usage when the selected model changes', async () => {
+  const f = fixture()
+  const file = f.write('model', { model: 'before', tokenUsage: usage(500, 100) })
+  const message = (day: number) =>
+    appendFileSync(
+      file + '.jsonl',
+      JSON.stringify({ type: 'message', timestamp: '2026-12-0' + day + 'T04:00:00Z' }) + '\n',
+    )
+  message(2)
+  await droidReader.scan(f.ctx)
+  message(3)
+  writeFileSync(
+    file + '.settings.json',
+    JSON.stringify({ model: 'after', tokenUsage: usage(510, 105) }),
+  )
+  await droidReader.scan(f.ctx)
+  expect(
+    [2, 3].map(
+      (day) =>
+        f.db.totals(Date.UTC(2026, 11, day), Date.UTC(2026, 11, day + 1), { droid: 'log' })[0]
+          ?.input,
+    ),
+  ).toEqual([500, 10])
+})

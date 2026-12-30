@@ -8,7 +8,13 @@ import type { TokenTotals } from '@shared/thread'
 import type { ModelTokens, PromptResult } from '../connection'
 import { addTokenTotals } from '../session-updates'
 import { eachLine, openLog } from '../usage/lines'
-import { droidSessions, droidUsage, object, type DroidUsage } from '../usage/readers/droid-data'
+import {
+  droidSessions,
+  droidUsage,
+  isDroidPrompt,
+  object,
+  type DroidUsage,
+} from '../usage/readers/droid-data'
 import { addModels } from './agy-steering'
 import type { AcpHooks } from './connection'
 
@@ -19,15 +25,32 @@ interface Snapshot {
   counters: DroidUsage | null
 }
 
-async function snapshot(root: string, id: string): Promise<Snapshot | null> {
+async function snapshot(
+  root: string,
+  id: string,
+  paths: Map<string, string>,
+): Promise<Snapshot | null> {
   if (!/^[a-zA-Z0-9_-]+$/.test(id)) return null
-  const folders = await readdir(root, { withFileTypes: true })
-  for (const dir of folders) {
-    if (!dir.isDirectory()) continue
-    const file = path.join(root, dir.name, id + '.jsonl')
+  const inspect = async (file: string) => {
     const info = await lstat(file).catch(() => null)
-    if (info?.isFile())
-      return { file, offset: info.size, ino: info.ino, counters: await readUsage(file) }
+    if (!info?.isFile()) return null
+    return { file, offset: info.size, ino: info.ino, counters: await readUsage(file) }
+  }
+  // Only reuse the location. Each prompt needs a fresh file identity, offset and baseline.
+  const known = paths.get(id)
+  if (known) {
+    const dir = await lstat(path.dirname(known)).catch(() => null)
+    const found = dir?.isDirectory() && (await inspect(known))
+    if (found) return found
+    paths.delete(id)
+  }
+  for (const dir of await readdir(root, { withFileTypes: true })) {
+    if (!dir.isDirectory()) continue
+    const found = await inspect(path.join(root, dir.name, id + '.jsonl'))
+    if (found) {
+      paths.set(id, found.file)
+      return found
+    }
   }
   return null
 }
@@ -91,16 +114,17 @@ interface Span {
 
 type Report = (id: string, tokens: TokenTotals, span: Span) => void
 
+interface Call {
+  timing: Span
+  counters?: Promise<DroidUsage | null>
+}
+
 interface Turn {
   before: Snapshot | null
   started: number
-  baseline: DroidUsage | null
-  span: Span
+  prompts: number
+  calls: Call[]
   tools: Set<string>
-  pending: Promise<void>
-  sampled: boolean
-  hadTools: boolean
-  lastSpan?: Span
 }
 
 function span(now: number): Span {
@@ -112,8 +136,8 @@ async function figures(snapshot: Snapshot, turn: Turn) {
   if (!file.isFile() || file.ino !== snapshot.ino || file.size < snapshot.offset) return null
   const log = await openLog(snapshot.file)
   const users = new Set<string>()
-  let previousTurn = false
   const recorded = new Map<string, DroidUsage>()
+  let foreign = false
   await eachLine(
     log.source,
     snapshot.offset,
@@ -122,37 +146,88 @@ async function figures(snapshot: Snapshot, turn: Turn) {
       try {
         data = object(JSON.parse(line))
       } catch {
+        foreign = true
         return
       }
       if (!data) return
       if (
         data.type === 'message' &&
-        object(data.message)?.role === 'user' &&
-        typeof data.id === 'string'
+        isDroidPrompt(data.message) &&
+        typeof data.id === 'string' &&
+        data.id
       ) {
-        // The transcript may only be created by this prompt. Reject earlier turns in it.
-        if (
-          turn.before ||
-          (typeof data.timestamp === 'string' && Date.parse(data.timestamp) >= turn.started)
-        )
-          users.add(data.id)
+        // A buffered earlier message may arrive after our offset. Without an offset
+        // only an explicit timestamp identifies a new message.
+        const current =
+          typeof data.timestamp === 'string'
+            ? Date.parse(data.timestamp) >= turn.started
+            : turn.before !== null
+        if (current) users.add(data.id)
+        else foreign = true
       }
       if (data.type === 'agent_turn_figures') {
         if (typeof data.turnId !== 'string' || !users.has(data.turnId)) {
-          previousTurn = true
+          foreign = true
           return
         }
         const usage = droidUsage(object(data.figures)?.tokenUsage)
         if (usage) recorded.set(data.turnId, usage)
+        else foreign = true
       }
     },
     { contains: ['"message"', '"agent_turn_figures"'] },
   )
-  const items = [...recorded.values()]
-  return { items, hasUser: users.size > 0, previousTurn }
+  return { items: [...recorded.values()], users: users.size, foreign, source: log.source }
+}
+
+/** A settings delta has no turn ID. Only an isolated first prompt can rule out an earlier
+ * turn flushing after prepare, even after reconnecting or abandoning a previous prompt. */
+async function isolatedDelta(
+  id: string,
+  before: Snapshot,
+  details: NonNullable<Awaited<ReturnType<typeof figures>>>,
+) {
+  if (details.foreign || !before.counters || !before.offset || before.offset > 65536) return null
+  const prefix = await details.source.read(0, before.offset)
+  const line = prefix.toString('utf8').trim()
+  if (line.includes('\n')) return null
+  const header = object(JSON.parse(line))
+  if (header?.type !== 'session_start' || header.id !== id) return null
+  return delta(before.counters, await readUsage(before.file))
+}
+
+/** Context updates can arrive in the middle of one model call. Only a tool boundary can
+ * separate streams here. Use per-call snapshots only if they reconcile with the keyed turn. */
+async function measuredCalls(turn: Turn, usage: DroidUsage): Promise<[DroidUsage, Span][]> {
+  if (turn.tools.size || !usage.calls) return []
+  const calls = turn.calls.filter((c) => c.timing.first !== null)
+  if (calls.length !== usage.calls) return []
+  if (calls.length === 1) return [[usage, calls[0]!.timing]]
+  const start = turn.before?.counters
+  if (!start) return []
+  let previous = start
+  const samples: [DroidUsage, Span][] = []
+  for (const call of calls) {
+    const next = await call.counters
+    if (!next) return []
+    const step = delta(previous, next)
+    if (step?.calls !== 1) return []
+    samples.push([step, call.timing])
+    previous = next
+  }
+  const total = delta(start, previous)
+  if (
+    !total ||
+    total.tokens.input !== usage.tokens.input ||
+    total.tokens.output !== usage.tokens.output ||
+    total.tokens.total !== usage.tokens.total
+  )
+    return []
+  return samples
 }
 
 export class DroidMetrics {
+  private readonly paths = new Map<string, string>()
   private readonly turns = new Map<string, Turn>()
   private readonly root: string
   constructor(
@@ -167,19 +242,25 @@ export class DroidMetrics {
   }
 
   async prepare(id: string, cancelled?: () => boolean) {
-    const before = await snapshot(this.root, id).catch(() => null)
+    const before = await snapshot(this.root, id, this.paths).catch(() => null)
     if (cancelled?.()) return
     const started = Date.now()
     this.turns.set(id, {
       before,
       started,
-      baseline: before?.counters ?? null,
-      span: span(started),
+      prompts: 1,
+      calls: [{ timing: span(started) }],
       tools: new Set(),
-      pending: Promise.resolve(),
-      sampled: false,
-      hadTools: false,
     })
+  }
+
+  /** Count a follow-up before sending it. Its log message may itself arrive late. */
+  steer(id: string) {
+    const turn = this.turns.get(id)
+    if (turn) turn.prompts++
+    return () => {
+      if (turn) turn.prompts--
+    }
   }
 
   update(
@@ -189,60 +270,34 @@ export class DroidMetrics {
     const turn = this.turns.get(id)
     if (!turn) return
     const now = Date.now()
+    const call = turn.calls.at(-1)!
+    const timing = call.timing
     switch (update.sessionUpdate) {
       case 'agent_message_chunk':
       case 'agent_thought_chunk':
         if (turn.tools.size) return
-        turn.span.first ??= now
-        turn.span.last = now
-        turn.span.thought ||= update.sessionUpdate === 'agent_thought_chunk'
+        timing.first ??= now
+        timing.last = now
+        timing.thought ||= update.sessionUpdate === 'agent_thought_chunk'
+        // A previous update described only a prefix of this stream.
+        call.counters = undefined
         break
       case 'tool_call':
       case 'tool_call_update':
-        turn.hadTools = true
         if (!update.toolCallId) return
         if (
           update.status === 'completed' ||
           update.status === 'failed' ||
           update.status === 'cancelled'
         ) {
-          turn.tools.delete(update.toolCallId)
-          if (!turn.tools.size) turn.span = span(now)
+          if (turn.tools.delete(update.toolCallId) && !turn.tools.size)
+            turn.calls.push({ timing: span(now) })
         } else turn.tools.add(update.toolCallId)
         break
-      case 'usage_update': {
-        const before = turn.before
-        if (!before || !turn.baseline || turn.span.first === null) return
-        const captured = turn.span
-        turn.lastSpan = captured
-        turn.span = span(now)
-        const read = readUsage(before.file)
-        turn.pending = turn.pending
-          .then(async () => {
-            const next = await read
-            if (this.turns.get(id) !== turn || !next) return
-            const call = delta(turn.baseline, next)
-            turn.baseline = next
-            if (call?.calls !== 1) return
-            const appended = await figures(before, turn)
-            if (appended?.hasUser && !appended.previousTurn && this.turns.get(id) === turn)
-              this.sample(id, turn, call, captured)
-          })
-          .catch(() => {})
-      }
+      case 'usage_update':
+        if (turn.before?.counters && timing.first !== null)
+          call.counters = readUsage(turn.before.file)
     }
-  }
-
-  private sample(id: string, turn: Turn, usage: DroidUsage, timing: Span) {
-    if (
-      timing.first === null ||
-      timing.last === null ||
-      timing.last <= timing.first ||
-      !usage.tokens.output
-    )
-      return
-    this.report(id, usage.tokens, timing)
-    turn.sampled = true
   }
 
   async finish(id: string, result: PromptResult) {
@@ -250,20 +305,25 @@ export class DroidMetrics {
     if (!turn) return
     try {
       if (result.stopReason !== 'end_turn') return
-      await turn.pending
       for (const wait of [0, 50, 120]) {
         if (wait) await delay(wait)
         if (this.turns.get(id) !== turn) return
-        const current = turn.before ?? (await snapshot(this.root, id))
+        const current = turn.before ?? (await snapshot(this.root, id, this.paths))
         if (!current) continue
         const details = await figures(turn.before ?? { ...current, offset: 0 }, turn)
-        if (!details?.hasUser) continue
-        let items = details.items
-        if (!items.length && !details.previousTurn && wait === 120) {
-          const change = delta(turn.before?.counters ?? null, await readUsage(current.file))
-          if (change) items = [change]
+        if (!details || details.users < turn.prompts) continue
+        const { items } = details
+        if (items.length !== details.users) {
+          if (wait !== 120 || items.length || details.users !== 1 || !turn.before) continue
+          const change = await isolatedDelta(id, turn.before, details)
+          if (change && this.turns.get(id) === turn && !result.tokens && !result.models.length) {
+            result.tokens = change.tokens
+            result.models = change.models
+          }
+          return
         }
-        if (!items.length) continue
+        const samples =
+          items.length === 1 && !details.foreign ? await measuredCalls(turn, items[0]!) : []
         if (this.turns.get(id) !== turn) return
         if (!result.tokens && !result.models.length) {
           for (const usage of items) {
@@ -271,14 +331,15 @@ export class DroidMetrics {
             result.models = addModels(result.models, usage.models)
           }
         }
-        const only = items.length === 1 ? items[0] : null
-        if (!turn.sampled && only?.calls === 1 && !turn.hadTools)
-          this.sample(
-            id,
-            turn,
-            only,
-            turn.span.first === null ? (turn.lastSpan ?? turn.span) : turn.span,
+        for (const [usage, timing] of samples) {
+          if (
+            timing.first !== null &&
+            timing.last !== null &&
+            timing.last > timing.first &&
+            usage.tokens.output
           )
+            this.report(id, usage.tokens, timing)
+        }
         return
       }
     } catch {
@@ -289,9 +350,11 @@ export class DroidMetrics {
   }
 
   forget(id: string) {
+    this.paths.delete(id)
     this.turns.delete(id)
   }
   stop() {
+    this.paths.clear()
     this.turns.clear()
   }
 }

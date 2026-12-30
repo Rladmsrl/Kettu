@@ -2,6 +2,7 @@ import { appendFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'n
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
+import { addSpeedSample, displaySpeed, timeRequest } from '@shared/output-speed'
 import type { PromptResult } from '../connection'
 import { DroidMetrics } from './droid-metrics'
 
@@ -49,7 +50,7 @@ function fixture() {
   const report = vi.fn()
   const metrics = new DroidMetrics({ home }, report)
   const result: PromptResult = { stopReason: 'end_turn', tokens: null, models: [] }
-  return { user, figures, report, result, metrics, snapshot }
+  return { log, user, figures, report, result, metrics, snapshot }
 }
 
 it('uses only this prompt’s figures, preferring native usage when it exists', async () => {
@@ -132,4 +133,143 @@ it('ignores a delayed counter increase from the preceding turn', async () => {
   await f.metrics.finish('s', f.result)
   expect(f.result.tokens).toBeNull()
   expect(f.report).not.toHaveBeenCalled()
+})
+
+it('a delayed counter flush after a finished turn must not charge the next one', async () => {
+  const f = fixture()
+  await f.metrics.prepare('s')
+  f.user()
+  f.figures('new')
+  await f.metrics.finish('s', f.result)
+  expect(f.result.tokens?.output).toBe(8)
+  await f.metrics.prepare('s')
+  f.log({ type: 'message', id: 'second', message: { role: 'user' } })
+  // The settings writer catches up with the preceding completed turn. No figures for second.
+  f.snapshot(104, 58, 4)
+  const next: PromptResult = { tokens: null, models: [], stopReason: 'end_turn' }
+  await f.metrics.finish('s', next)
+  expect(next.tokens).toBeNull()
+})
+it('a context-only usage update should not reset the interval of a single call', async () => {
+  const f = fixture()
+  let now = 1000
+  vi.spyOn(Date, 'now').mockImplementation(() => now)
+  await f.metrics.prepare('s')
+  f.user()
+  now = 1100
+  f.metrics.update('s', { sessionUpdate: 'agent_message_chunk' })
+  now = 3000
+  f.metrics.update('s', { sessionUpdate: 'agent_message_chunk' })
+  now = 3100
+  f.metrics.update('s', { sessionUpdate: 'usage_update' })
+  now = 3200
+  f.metrics.update('s', { sessionUpdate: 'agent_message_chunk' })
+  now = 4000
+  f.metrics.update('s', { sessionUpdate: 'agent_message_chunk' })
+  f.log({
+    type: 'agent_turn_figures',
+    turnId: 'new',
+    figures: { tokenUsage: { byModel: { m: counters(20, 300, 1) } } },
+  })
+  await f.metrics.finish('s', f.result)
+  expect(f.report).toHaveBeenCalledOnce()
+  const [, tokens, span] = f.report.mock.calls[0]!
+  const sample = timeRequest(tokens.output, span.sent, span.first, span.last)!
+  const speed = addSpeedSample(null, sample, 1000)!
+  expect(displaySpeed(speed).rate).toBeCloseTo(100, 1)
+})
+it('allow the steered answer to finish writing before publishing a partial result', async () => {
+  const f = fixture()
+  await f.metrics.prepare('s')
+  f.user()
+  f.figures('new')
+  f.log({ type: 'message', id: 'steer', message: { role: 'user' } })
+  const late = new Promise<void>((resolve) =>
+    setTimeout(() => {
+      f.figures('steer')
+      resolve()
+    }, 20),
+  )
+  await f.metrics.finish('s', f.result)
+  await late
+  expect(f.result.tokens?.output).toBe(16)
+})
+
+it('does not publish the first answer if the accepted follow-up never appears', async () => {
+  const f = fixture()
+  await f.metrics.prepare('s')
+  f.user()
+  f.metrics.steer('s')
+  f.figures()
+  f.snapshot(104, 58, 4)
+  await f.metrics.finish('s', f.result)
+  expect(f.result.tokens).toBeNull()
+  expect(f.result.models).toEqual([])
+  expect(f.report).not.toHaveBeenCalled()
+})
+
+it('does not wait on tool results, hidden messages or a refused follow-up', async () => {
+  const f = fixture()
+  await f.metrics.prepare('s')
+  f.user()
+  const refused = f.metrics.steer('s')
+  refused()
+  f.log({
+    type: 'message',
+    id: 'result',
+    message: { role: 'user', content: [{ type: 'tool_result' }] },
+  })
+  f.log({
+    type: 'message',
+    id: 'hidden',
+    message: { role: 'user', visibility: 'hidden', content: [{ type: 'text' }] },
+  })
+  f.log({
+    type: 'message',
+    id: 'instructions',
+    message: {
+      role: 'user',
+      visibility: 'llm_only',
+      interactionMode: 'auto',
+      content: [{ type: 'text' }],
+    },
+  })
+  f.figures()
+  await f.metrics.finish('s', f.result)
+  expect(f.result.tokens?.output).toBe(8)
+})
+
+it('discards a cancelled turn’s late counters even when a context update arrives during output', async () => {
+  const f = fixture()
+  await f.metrics.prepare('s')
+  f.user()
+  await f.metrics.finish('s', { stopReason: 'cancelled', tokens: null, models: [] })
+  await f.metrics.prepare('s')
+  f.log({ type: 'message', id: 'second', message: { role: 'user' } })
+  let now = 1000
+  vi.spyOn(Date, 'now').mockImplementation(() => now)
+  f.metrics.update('s', { sessionUpdate: 'agent_message_chunk' })
+  now = 2000
+  f.metrics.update('s', { sessionUpdate: 'agent_message_chunk' })
+  f.snapshot(104, 58, 4)
+  f.metrics.update('s', { sessionUpdate: 'usage_update' })
+  await f.metrics.finish('s', f.result)
+  expect(f.result.tokens).toBeNull()
+  expect(f.report).not.toHaveBeenCalled()
+})
+
+it('excludes a previous user message and its figures when both flush after prepare', async () => {
+  const f = fixture()
+  await f.metrics.prepare('s')
+  f.log({
+    type: 'message',
+    id: 'old',
+    timestamp: '2001-01-01T00:00:00Z',
+    message: { role: 'user' },
+  })
+  f.figures('old')
+  f.user()
+  f.figures()
+  await f.metrics.finish('s', f.result)
+  expect(f.result.tokens?.output).toBe(8)
 })

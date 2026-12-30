@@ -5997,7 +5997,14 @@ export class AcpConnection implements AgentConnection {
       // agy takes the message as a prompt of its own, which ends the one before it.
       const chain = this.chains.get(sessionId)
       if (!chain) return 'promptRequired'
-      if (this.droid) return chain.steer(() => this.sendPrompt(sessionId, prompt))
+      if (this.droid)
+        return chain.steer(() => {
+          const refused = this.droidMetrics?.steer(sessionId)
+          return this.sendPrompt(sessionId, prompt).catch((error) => {
+            refused?.()
+            throw error
+          })
+        })
       this.flushAgySuggestionBoundary(sessionId, this.targets.get(sessionId), false)
       const before = this.agyWait?.generationOf(sessionId)
       const outcome = await chain.steer(() => this.sendPrompt(sessionId, prompt))

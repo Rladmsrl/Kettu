@@ -28205,6 +28205,14 @@ export class SessionManager {
         ref: { kind: 'attachment', attachment: { ...store.view(record.id), ...sent.changes } },
       })
     }
+    // Stored images, raw image refs and resends bypass sendAttachment.
+    if (prompt !== supported) {
+      for (const [index, block] of wire.entries()) {
+        if (block.type !== 'image') continue
+        if (!store) throw invalidParams(t('session.noAttachments'))
+        wire[index] = await store.linkReplayedImage(block, live.id)
+      }
+    }
     const toolSkills = this.deps.toolSkills?.(live.record)
     if (toolSkills && toolSkills.length > 0) {
       const promptText = content

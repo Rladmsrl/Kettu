@@ -35,7 +35,7 @@ import { isAnimatedGif } from '@shared/image-info'
 import type { Platform } from '@shared/platform'
 import type { Attachment } from '@shared/thread'
 import type { StepInputAttachment } from '@shared/workflow'
-import type { PromptBlock } from './connection'
+import type { PromptBlock, PromptImageBlock } from './connection'
 import { HostError, invalidParams, notFound } from './errors'
 import { t } from './i18n'
 import { canonicalizePath, folderName, isAbsolutePath, isInside } from './paths'
@@ -855,6 +855,16 @@ export class Attachments {
     sessionId: string | null = null,
   ): Promise<string> {
     return pathToFileURL(await this.sent.write(fileName(record), data, sessionId)).href
+  }
+
+  /** A resumed image has no draft record. Link a copy of its saved bytes just as for a new
+   * image sent to a model that only accepts text, even if the original file has changed. */
+  async linkReplayedImage(image: PromptImageBlock, sessionId: string): Promise<PromptBlock> {
+    const data = Buffer.from(image.data, 'base64')
+    const hash = createHash('sha256').update(data).digest('hex')
+    const extension = EXTENSIONS[image.mimeType] ?? ''
+    const copy = await this.sent.write(hash + extension, data, sessionId)
+    return linkBlock(pathToFileURL(copy).href, 'image' + extension, image.mimeType, data.byteLength)
   }
 
   async remove(id: string): Promise<void> {

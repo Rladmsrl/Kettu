@@ -4,7 +4,7 @@ import { object } from '../usage/readers/droid-data'
 interface Model {
   multiplier: number | null
   images: boolean | null
-  efforts: string[]
+  efforts: string[] | null
   defaultEffort: string | null
 }
 
@@ -32,7 +32,7 @@ export class DroidModels {
           images: typeof model.noImageSupport === 'boolean' ? !model.noImageSupport : null,
           efforts: Array.isArray(efforts)
             ? efforts.filter((item): item is string => typeof item === 'string')
-            : [],
+            : null,
           defaultEffort:
             typeof model.defaultReasoningEffort === 'string' ? model.defaultReasoningEffort : null,
         })
@@ -57,9 +57,12 @@ export class DroidModels {
     }
     const active = this.models.get(model.value)
     const effort = options.find((o) => o.category === 'thought_level')
-    if (active?.efforts.length && effort?.choices) {
-      const choices = effort.choices.filter((c) => active.efforts.includes(c.value))
-      if (choices.length) {
+    const supported = active?.efforts
+    if (supported && effort?.choices) {
+      const choices = effort.choices.filter((c) => supported.includes(c.value))
+      // An absent catalog field leaves ACP in charge. An explicit list is a constraint.
+      if (!choices.length) options.splice(options.indexOf(effort), 1)
+      else {
         effort.choices = choices
         if (!choices.some((c) => c.value === effort.value))
           effort.value =

@@ -13,7 +13,9 @@ import {
   type ScanContext,
   type UsageRow,
 } from '../model'
-import { droidSessions, droidUsage, object, type DroidUsage } from './droid-data'
+import { droidSessions, droidUsage, isDroidPrompt, object, type DroidUsage } from './droid-data'
+
+type Balance = ModelTotal & { at: number }
 
 interface State {
   sessionId: string
@@ -23,6 +25,9 @@ interface State {
   covered: ModelTotal[]
   settings: string
   snapshot?: ModelTotal[]
+  balances?: Balance[]
+  aggregate?: boolean
+  pending?: [string, number][]
 }
 
 function parts(usage: DroidUsage): ModelTotal[] {
@@ -34,6 +39,57 @@ function parts(usage: DroidUsage): ModelTotal[] {
     cacheWrite: tokens.cacheWrite ?? 0,
     cacheWrite1h: 0,
   }))
+}
+
+const counters = ['input', 'output', 'cacheRead', 'cacheWrite', 'cacheWrite1h'] as const
+
+/** A later message is no evidence that an earlier counter was spent again. Keep the
+ * dates of previously observed increments, giving detailed turns precedence. */
+function reconcile(state: State, at: number, turns: UsageRow[] = []): Balance[] {
+  const remaining = beyond(state.snapshot ?? [], state.covered)
+  // Match late figures against the balance on their own day before clipping other days.
+  // Older settings only name the currently selected model. Its total spans every model
+  // used in the session, including previously dated balances under a different name.
+  const aggregate = state.aggregate ? state.snapshot?.[0]?.model : undefined
+  const dateKey = (part: Balance) =>
+    new Date(part.at).toDateString() + ':' + (aggregate ?? part.model)
+  const prior = beyond(
+    (state.balances ?? []).map((b) => ({ ...b, model: aggregate ?? b.model })),
+    [],
+  )
+  const detailed = new Map<string, ModelTotal>()
+  for (const row of turns) {
+    const key = dateKey(row)
+    const sum = detailed.get(key)
+    if (!sum) detailed.set(key, { ...row })
+    else for (const field of counters) sum[field] += row[field]
+  }
+  const balances: Balance[] = []
+  for (const old of state.balances ?? []) {
+    const model = aggregate ?? old.model
+    const left = remaining.get(model)
+    if (!left) continue
+    const previous = prior.get(model)!
+    const keep = { ...old }
+    const exact = detailed.get(dateKey(old))
+    for (const key of counters) {
+      const reduction = Math.max(0, previous[key] - left[key])
+      const matched = Math.min(keep[key], exact?.[key] ?? 0, reduction)
+      previous[key] -= old[key]
+      if (exact) exact[key] -= matched
+      keep[key] = Math.min(keep[key] - matched, left[key])
+      left[key] -= keep[key]
+    }
+    if (counters.some((key) => keep[key])) balances.push(keep)
+  }
+  for (const [model, part] of remaining) {
+    if (!counters.some((key) => part[key])) continue
+    const same = balances.find((b) => b.model === model && b.at === at)
+    if (same) {
+      for (const key of counters) same[key] += part[key]
+    } else balances.push({ model, at, ...part })
+  }
+  return balances
 }
 
 function prior(cursor: FileCursor | null): State | null {
@@ -73,7 +129,10 @@ async function readPair(
   if (!/^[a-zA-Z0-9_-]+$/.test(sessionId)) return
   const state: State =
     start && old ? old : { sessionId, project: null, at: 0, seen: [], covered: [], settings: '' }
+  // Upgrade an existing cursor before the next message changes its timestamp.
+  if (!state.balances && state.snapshot && state.at) state.balances = reconcile(state, state.at)
   const seen = new Set(state.seen)
+  const pending = new Map(state.pending)
   const covered = new Map(state.covered.map((part) => [part.model, part]))
   const prefix = 'droid:' + sessionId + ':'
   const rows: UsageRow[] = []
@@ -95,7 +154,11 @@ async function readPair(
         state.project = typeof entry.cwd === 'string' ? entry.cwd : null
       } else if (entry.type === 'message' && typeof entry.timestamp === 'string') {
         const time = Date.parse(entry.timestamp)
-        if (Number.isFinite(time)) state.at = time
+        if (Number.isFinite(time)) {
+          state.at = time
+          if (typeof entry.id === 'string' && !seen.has(entry.id) && isDroidPrompt(entry.message))
+            pending.set(entry.id, time)
+        }
       } else if (valid && entry.type === 'agent_turn_figures') {
         const turn = entry.turnId
         const usage = droidUsage(object(entry.figures)?.tokenUsage)
@@ -105,6 +168,8 @@ async function readPair(
         }
         if (seen.has(turn)) return
         seen.add(turn)
+        const at = pending.get(turn) ?? state.at
+        pending.delete(turn)
         const group = parts(usage)
         for (const [model, part] of beyond(group, [])) {
           const prev = covered.get(model)
@@ -124,7 +189,7 @@ async function readPair(
             sessionId,
             project: state.project,
             agentId,
-            at: state.at,
+            at,
             reasoning: null,
             turn: 0,
           })
@@ -138,6 +203,7 @@ async function readPair(
     return
   }
   state.seen = [...seen]
+  state.pending = [...pending]
   state.covered = [...covered.values()]
   state.settings = stamp
   if (info) {
@@ -147,21 +213,21 @@ async function readPair(
       const usage = droidUsage(data?.tokenUsage, typeof data?.model === 'string' ? data.model : '')
       if (!data || (!usage && data.tokenUsage != null)) throw new Error('Invalid counters')
       state.snapshot = usage ? parts(usage) : []
+      state.aggregate = !Object.keys(object(object(data.tokenUsage)?.byModel) ?? {}).length
     } catch {
       // A concurrent rewrite must not hide valid turns or discard an earlier balance.
       state.settings = 'retry'
       ctx.log('warn', 'Could not read the Droid usage snapshot. Retrying on the next scan.')
     }
-    for (const [model, part] of beyond(state.snapshot ?? [], state.covered)) {
+    state.balances = reconcile(state, state.at || Number(info.mtimeNs / 1000000n), rows)
+    for (const part of state.balances) {
       rows.push({
         ...part,
-        key: prefix + 'balance:' + model,
-        model,
+        key: prefix + 'balance:' + part.at + ':' + part.model,
         source: 'log',
         agentId,
         sessionId,
         project: state.project,
-        at: state.at || Number(info.mtimeNs / 1000000n),
         reasoning: null,
         turn: 0,
       })

@@ -3754,13 +3754,17 @@ export class AcpV2Connection implements AgentConnection {
       return 'promptRequired'
     }
     this.flushAgySystemBoundary(sessionId, this.targets.get(sessionId))
+    const refused = this.droidMetrics?.steer(sessionId)
     const response = await this.call(() =>
       this.connection.agent.request(methods.agent.session.prompt, {
         sessionId,
         prompt: v2ContentBlocks(prompt, this.agy),
         idempotencyKey: randomUUID(),
       }),
-    )
+    ).catch((error) => {
+      refused?.()
+      throw error
+    })
     this.flushAgySystemBoundary(sessionId, this.targets.get(sessionId))
     run.echoedUserMessages.add(response.messageId)
     return 'injected'
