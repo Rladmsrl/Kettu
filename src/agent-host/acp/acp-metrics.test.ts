@@ -10,7 +10,7 @@ import { newTurnScope, type MapperOutput } from '../session-updates'
 import { AcpMetrics, type RequestLog } from './acp-metrics'
 
 /** A session whose clock the test moves, and what its metrics make of it. */
-function session(log?: RequestLog) {
+function session(log?: RequestLog, clearPreviousSpeed = false) {
   let now = 1_000
   let thread = threadFromSnapshot({
     session: {
@@ -55,7 +55,12 @@ function session(log?: RequestLog) {
       thread = applyPatches(thread, out.patches)
     },
   }
-  const metrics = new AcpMetrics({ target: () => target, now: () => now, ...(log ? { log } : {}) })
+  const metrics = new AcpMetrics({
+    clearPreviousSpeed,
+    target: () => target,
+    now: () => now,
+    ...(log ? { log } : {}),
+  })
   return {
     metrics,
     view: () => thread.session,
@@ -299,4 +304,20 @@ describe('the requests OMP records', () => {
     await vi.waitFor(() => expect(run.view().speed).toBeNull())
     expect(run.view().lastRequest).toMatchObject({ output: 400 })
   })
+})
+
+it('clears the previous Droid speed until the new turn has its own measured call', () => {
+  const run = session(undefined, true)
+  run.start(1000)
+  run.metrics.onMeasuredCall('s', tokens(0), {
+    sent: 1000,
+    first: 1100,
+    last: 2600,
+    thought: false,
+  })
+  run.end(2700, 'end_turn', null)
+  expect(run.view().speed?.last).toBeDefined()
+  run.start(3000)
+  run.end(3100, 'end_turn', null)
+  expect(run.view().speed).toBeNull()
 })

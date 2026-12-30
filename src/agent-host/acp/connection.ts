@@ -94,8 +94,6 @@ import {
   AGY_FILE_TOKEN_ENV,
   detectAgyRecentAcpTransientNetworkError,
   isAgyExplicitAuthRejection,
-  isAgyTokenRefreshFailure,
-  isAgyTransientNetworkError,
 } from '../antigravity-token'
 import { t } from '../i18n'
 import { normalizeLocalPath } from '../paths'
@@ -415,6 +413,13 @@ import { createKimiGoalTracker, tryDeliverKimiGoalUpdate, type KimiGoalTracker }
 import { OmpBackgroundWait } from './omp-background-wait'
 import { ownTitles } from './own-titles'
 import { applyOpenedProviderModel } from './provider-model'
+import {
+  routerText,
+  glmMissingKeyText,
+  agyRefreshFailureText,
+  agyTransientNetworkText,
+} from './connection-errors'
+import { DroidMetrics } from './droid-metrics'
 import { formatRpcErrorMessage } from './rpc-error'
 import { devecoSignedOut } from './deveco'
 import { DELEGATED_SIGN_IN, delegatedSignInStart, requestUrlElicitation } from './sign-in'
@@ -459,54 +464,6 @@ export function inProcessTransport(
       }
     },
   }
-}
-
-/** The words for what the session router reports with a `data.reason`; the agent's own otherwise. */
-function routerText(error: RequestError): string {
-  const data = error.data as { reason?: unknown; folder?: unknown } | null
-  if (data?.reason === 'folder_missing') {
-    return t('agent.sessionFolderMissing', { folder: String(data.folder ?? '(none)') })
-  }
-  if (data?.reason === 'no_session_flag') return t('agent.noSessionFlag')
-  return formatRpcErrorMessage(error)
-}
-
-const GLM_MISSING_KEY = /no api key found.*Z_AI_API_KEY/i
-
-/** Extracts `glm-acp-agent`'s missing-key message when it surfaces as an uncoded JSON-RPC error. */
-function glmMissingKeyText(error: RequestError): string | null {
-  const details = (error.data as { details?: unknown } | null)?.details
-  if (typeof details === 'string' && GLM_MISSING_KEY.test(details)) return details
-  if (GLM_MISSING_KEY.test(error.message)) return error.message
-  return null
-}
-
-/** Extracts an Antigravity OAuth refresh-token rejection message from a JSON-RPC error. */
-function agyRefreshFailureText(error: RequestError): string | null {
-  const details = (error.data as { details?: unknown } | null)?.details
-  if (typeof details === 'string' && isAgyTokenRefreshFailure(details)) return details
-  const routed = routerText(error)
-  if (isAgyTokenRefreshFailure(routed)) return routed
-  if (isAgyTokenRefreshFailure(error.message)) return error.message
-  return null
-}
-
-/** Extracts an Antigravity transient network error from a JSON-RPC error, excluding explicit auth rejections. */
-function agyTransientNetworkText(error: RequestError): string | null {
-  const details = (error.data as { details?: unknown } | null)?.details
-  const formatted = formatRpcErrorMessage(error)
-  const routed = routerText(error)
-  const candidates = [
-    ...(typeof details === 'string' ? [details] : []),
-    formatted,
-    routed,
-    error.message,
-  ]
-  if (candidates.some((text) => isAgyExplicitAuthRejection(text))) return null
-  for (const text of candidates) {
-    if (isAgyTransientNetworkError(text)) return text
-  }
-  return null
 }
 
 /** `session-router` 在会话打开/恢复/分支响应 `_meta` 中回传的当前会话专属子进程身份键。 */
@@ -1166,6 +1123,7 @@ export class AcpConnection implements AgentConnection {
   /** Per-step timing and transcript metrics reader for Antigravity (agy) sessions. */
   private readonly agyMetrics: AgyMetrics | null = null
   /** Generic stream timing and token metrics tracker for all non-agy ACP harnesses. */
+  private readonly droidMetrics?: DroidMetrics
   private readonly acpMetrics: AcpMetrics | null = null
   /** Detects when agy finished replying and is idle waiting on background work. */
   private agyWait: AgyBackgroundWait | null = null
@@ -1728,7 +1686,12 @@ export class AcpConnection implements AgentConnection {
       this.rejectAllPendingPrompts()
     })
     if (!this.agy) {
+      if (this.droid)
+        this.droidMetrics = new DroidMetrics(hooks, (id, tokens, span) =>
+          this.acpMetrics?.onMeasuredCall(id, tokens, span),
+        )
       this.acpMetrics = new AcpMetrics({
+        clearPreviousSpeed: this.droid,
         target: (id) => this.targets.get(id),
         ...(hooks.requestLog ? { log: hooks.requestLog } : {}),
       })
@@ -2726,6 +2689,7 @@ export class AcpConnection implements AgentConnection {
       this.agySwarm?.noted(sessionId, update, replaying)
       this.agyMetrics?.onUpdate(sessionId, update, replaying)
       if (!replaying && this.acpMetrics) {
+        this.droidMetrics?.update(sessionId, update)
         if (
           update.sessionUpdate === 'agent_message_chunk' ||
           update.sessionUpdate === 'agent_thought_chunk'
@@ -2935,6 +2899,7 @@ export class AcpConnection implements AgentConnection {
     this.agyPromptUsageCapture.delete(sessionId)
     this.agyBoundProbed.delete(sessionId)
     this.agyMetrics?.forget(sessionId)
+    this.droidMetrics?.forget(sessionId)
     this.acpMetrics?.forget(sessionId)
     this.agyWait?.forget(sessionId)
     this.agyStreamRetry?.forget(sessionId)
@@ -2998,6 +2963,7 @@ export class AcpConnection implements AgentConnection {
     this.agyUsageGuest = null
     this.agyPromptUsageCapture.clear()
     this.agyMetrics?.stop()
+    this.droidMetrics?.stop()
     this.acpMetrics?.stop()
     this.agyWait?.stop()
     this.agyStreamRetry?.stop()
@@ -4515,6 +4481,7 @@ export class AcpConnection implements AgentConnection {
     this.subagents?.forget(sessionId)
     this.agySwarm?.forget(sessionId)
     this.agyMetrics?.forget(sessionId)
+    this.droidMetrics?.forget(sessionId)
     this.acpMetrics?.forget(sessionId)
     this.agyWait?.forget(sessionId)
     this.agyStreamRetry?.forget(sessionId)
@@ -4702,6 +4669,7 @@ export class AcpConnection implements AgentConnection {
         pending.waitingConfig = false
       }
       if (this.isClosed) throw new AgentRequestError('closed', 'The agent connection closed')
+      if (this.droidMetrics) await this.droidMetrics.prepare(sessionId, () => pending.settled)
       await this.agyMetrics?.preparePrompt(sessionId, () => pending.settled)
       if (pending.cancelled) return 'cancelled'
       if (this.isClosed) throw new AgentRequestError('closed', 'The agent connection closed')
@@ -4997,6 +4965,7 @@ export class AcpConnection implements AgentConnection {
         // 同步占位后异步执行挂起的完全访问切换，避免重启进程阻塞 prompt() 退出与 cancel 收敛。
         pendingSwitch = this.triggerSwitchPending(sessionId, { aborted })
         if (failed) {
+          this.droidMetrics?.forget(sessionId)
           this.acpMetrics?.onPromptEnd(sessionId, 'error', null)
           this.logCancelTiming(sessionId, {
             stopReason: null,
@@ -5016,7 +4985,12 @@ export class AcpConnection implements AgentConnection {
       ...(markerSuggestion ? { markerSuggestion } : {}),
     }
     this.agyMetrics?.onPromptEnd(sessionId, result.stopReason)
-    this.acpMetrics?.onPromptEnd(sessionId, result.stopReason, result.tokens)
+    if (this.droidMetrics) await this.droidMetrics.finish(sessionId, result)
+    this.acpMetrics?.onPromptEnd(
+      sessionId,
+      result.stopReason,
+      this.droidMetrics ? null : result.tokens,
+    )
     if (planning && result.stopReason === 'end_turn') await this.showPlan(sessionId)
     if (this.agy && result.stopReason === 'end_turn' && compactsAgy(this.version)) {
       if (ranCompact) this.showCompaction(sessionId)

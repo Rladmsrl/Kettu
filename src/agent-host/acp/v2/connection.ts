@@ -69,8 +69,6 @@ import {
   AGY_FILE_TOKEN_ENV,
   detectAgyRecentAcpTransientNetworkError,
   isAgyExplicitAuthRejection,
-  isAgyTokenRefreshFailure,
-  isAgyTransientNetworkError,
 } from '../../antigravity-token'
 import type { AgentTransport } from '../../driver'
 import { getEnv } from '../../find-command'
@@ -223,6 +221,13 @@ import {
 } from '../omp-elicitation'
 import { ownTitles } from '../own-titles'
 import { applyOpenedProviderModel } from '../provider-model'
+import {
+  routerText,
+  glmMissingKeyText,
+  agyRefreshFailureText,
+  agyTransientNetworkText,
+} from '../connection-errors'
+import { DroidMetrics } from '../droid-metrics'
 import { formatRpcErrorMessage } from '../rpc-error'
 import { DELEGATED_SIGN_IN, delegatedSignInStart, requestUrlElicitation } from '../sign-in'
 import type { AcpHooks, AcpTransport } from '../connection'
@@ -481,50 +486,6 @@ function v2Transport(transport: AcpTransport | AgentTransport): { stream: Stream
   return { stream: transport.stream as Stream, close: () => transport.close() }
 }
 
-function routerText(error: { message: string; data?: unknown }): string {
-  const data = error.data as { reason?: unknown; folder?: unknown } | null
-  if (data?.reason === 'folder_missing') {
-    return t('agent.sessionFolderMissing', { folder: String(data.folder ?? '(none)') })
-  }
-  if (data?.reason === 'no_session_flag') return t('agent.noSessionFlag')
-  return formatRpcErrorMessage(error)
-}
-
-const GLM_MISSING_KEY = /no api key found.*Z_AI_API_KEY/i
-
-function glmMissingKeyText(error: { message: string; data?: unknown }): string | null {
-  const details = (error.data as { details?: unknown } | null)?.details
-  if (typeof details === 'string' && GLM_MISSING_KEY.test(details)) return details
-  if (GLM_MISSING_KEY.test(error.message)) return error.message
-  return null
-}
-
-function agyRefreshFailureText(error: { message: string; data?: unknown }): string | null {
-  const details = (error.data as { details?: unknown } | null)?.details
-  if (typeof details === 'string' && isAgyTokenRefreshFailure(details)) return details
-  const routed = routerText(error)
-  if (isAgyTokenRefreshFailure(routed)) return routed
-  if (isAgyTokenRefreshFailure(error.message)) return error.message
-  return null
-}
-
-function agyTransientNetworkText(error: { message: string; data?: unknown }): string | null {
-  const details = (error.data as { details?: unknown } | null)?.details
-  const formatted = formatRpcErrorMessage(error)
-  const routed = routerText(error)
-  const candidates = [
-    ...(typeof details === 'string' ? [details] : []),
-    formatted,
-    routed,
-    error.message,
-  ]
-  if (candidates.some((text) => isAgyExplicitAuthRejection(text))) return null
-  for (const text of candidates) {
-    if (isAgyTransientNetworkError(text)) return text
-  }
-  return null
-}
-
 /** 单个 ACP v2 会话取消链路的关键时间点（单调时钟毫秒）。 */
 interface AcpV2CancelTrace {
   startedAt: number
@@ -595,6 +556,7 @@ export class AcpV2Connection implements AgentConnection {
   private readonly terminals = new V2TerminalTracker()
   private readonly gooseCalls = new Map<string, { tokens: TokenTotals | null; ids: Set<string> }>()
   private readonly cancelTraces = new Map<string, AcpV2CancelTrace>()
+  private readonly droidMetrics?: DroidMetrics
   private readonly acpMetrics: AcpMetrics
   private readonly unprompted = new Set<string>()
   private readonly agyHidden = new Set<string>()
@@ -1012,7 +974,12 @@ export class AcpV2Connection implements AgentConnection {
       })
 
     this.connection = app.connect(this.tap(transport.stream))
+    if (this.droid)
+      this.droidMetrics = new DroidMetrics(hooks, (id, tokens, span) =>
+        this.acpMetrics?.onMeasuredCall(id, tokens, span),
+      )
     this.acpMetrics = new AcpMetrics({
+      clearPreviousSpeed: this.droid,
       target: (id) => this.targets.get(id),
       ...(hooks.requestLog ? { log: hooks.requestLog } : {}),
     })
@@ -1595,6 +1562,7 @@ export class AcpV2Connection implements AgentConnection {
       const replaying = target.context().replaying
       this.deliverToTarget(sessionId, update, target, run)
       if (!replaying) {
+        this.droidMetrics?.update(sessionId, update)
         if (
           SessionUpdate.isAgentMessageChunk(update) ||
           SessionUpdate.isAgentThoughtChunk(update)
@@ -1807,7 +1775,7 @@ export class AcpV2Connection implements AgentConnection {
       stopReason === 'end_turn' ? 'end' : 'abort',
     )
     const finalTokens = (this.goose ? called : null) ?? tokens
-    this.acpMetrics.onPromptEnd(sessionId, stopReason, finalTokens)
+    if (!this.droidMetrics) this.acpMetrics.onPromptEnd(sessionId, stopReason, finalTokens)
     return {
       kind: 'ok',
       result: {
@@ -1959,6 +1927,7 @@ export class AcpV2Connection implements AgentConnection {
     if (!early) return
     this.pending.delete(sessionId)
     this.cancelTraces.delete(sessionId)
+    this.droidMetrics?.forget(sessionId)
     this.acpMetrics.forget(sessionId)
     for (const update of early.updates) {
       this.deliverToTarget(sessionId, update, target, run)
@@ -1971,6 +1940,7 @@ export class AcpV2Connection implements AgentConnection {
     if (options?.unload) return
     this.pending.delete(sessionId)
     this.cancelTraces.delete(sessionId)
+    this.droidMetrics?.forget(sessionId)
     this.acpMetrics.forget(sessionId)
     this.agyStreamRetry?.forget(sessionId)
     this.agySystemStrippers.delete(sessionId)
@@ -2035,6 +2005,7 @@ export class AcpV2Connection implements AgentConnection {
     this.codebuddyUnsyncedModels.clear()
     this.codebuddySyncedModels.clear()
     this.codebuddySyncInFlight.clear()
+    this.droidMetrics?.stop()
     this.acpMetrics.stop()
     this.terminals.clearAll()
     this.connection.close()
@@ -3394,6 +3365,7 @@ export class AcpV2Connection implements AgentConnection {
     this.runs.delete(sessionId)
     this.pending.delete(sessionId)
     this.hiddenCwds.delete(sessionId)
+    this.droidMetrics?.forget(sessionId)
     this.acpMetrics.forget(sessionId)
     this.agyStreamRetry?.forget(sessionId)
     this.agySystemStrippers.delete(sessionId)
@@ -3533,15 +3505,21 @@ export class AcpV2Connection implements AgentConnection {
       this.agyDirtyHidden.add(sessionId)
     }
     const run = this.runOf(sessionId)
-    if (this.agy || (this.codebuddy && this.codebuddyUnsyncedModels.has(sessionId))) {
+    if (
+      this.droidMetrics ||
+      this.agy ||
+      (this.codebuddy && this.codebuddyUnsyncedModels.has(sessionId))
+    ) {
       const { pending, settled } = this.beginPendingPrompt(run)
       try {
         const prep = (
-          this.agy
-            ? this.reattachAgyAfterServerRestart(sessionId, () => pending.settled).then(() =>
-                this.ensureAgyModelBeforePrompt(sessionId, () => pending.settled),
-              )
-            : this.ensureCodebuddyModelBeforePrompt(sessionId, () => pending.settled)
+          this.droidMetrics
+            ? this.droidMetrics.prepare(sessionId, () => pending.settled)
+            : this.agy
+              ? this.reattachAgyAfterServerRestart(sessionId, () => pending.settled).then(() =>
+                  this.ensureAgyModelBeforePrompt(sessionId, () => pending.settled),
+                )
+              : this.ensureCodebuddyModelBeforePrompt(sessionId, () => pending.settled)
         ).then(() => 'ready' as const)
         // Avoid unhandled rejections if cancellation settles before an in-flight fallback fails.
         prep.catch(() => {})
@@ -3624,6 +3602,7 @@ export class AcpV2Connection implements AgentConnection {
     } catch (error) {
       this.finishAgySystem(sessionId, this.targets.get(sessionId), 'abort')
       if (run.activePrompt === active) run.activePrompt = null
+      this.droidMetrics?.forget(sessionId)
       run.agyTurnNotice = null
       this.agyStreamRetry?.onPromptEnd(sessionId)
       if (this.agy && isAgyPoisonedModelError(error)) {
@@ -3634,9 +3613,14 @@ export class AcpV2Connection implements AgentConnection {
 
     try {
       const result = await turnDone
+      if (this.droidMetrics) {
+        await this.droidMetrics.finish(sessionId, result)
+        this.acpMetrics.onPromptEnd(sessionId, result.stopReason, null)
+      }
       this.logCancelTiming(sessionId, { stopReason: result.stopReason, failed: false })
       return result
     } catch (error) {
+      this.droidMetrics?.forget(sessionId)
       const resolved = await this.verifyAgyAuthError(this.toError(error), promptStartedAt)
       if (this.agy && isAgyPoisonedModelError(resolved)) {
         this.agyPoisonedSessions.add(sessionId)
@@ -3668,6 +3652,7 @@ export class AcpV2Connection implements AgentConnection {
     const byId = new Map<string, string>()
     this.pending.delete(sessionId)
     this.cancelTraces.delete(sessionId)
+    this.droidMetrics?.forget(sessionId)
     this.acpMetrics.forget(sessionId)
     const collector: V2HiddenCollector = {
       onUpdate: (update) => {

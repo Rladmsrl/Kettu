@@ -39,6 +39,7 @@ export interface AcpMetricsHost {
   target(sessionId: string): Pick<SessionTarget, 'context' | 'apply'> | undefined
   now?: () => number
   log?: RequestLog
+  clearPreviousSpeed?: boolean
 }
 
 /** The waits before looking again for a turn's last request, which may still be being written. */
@@ -165,6 +166,7 @@ export class AcpMetrics {
   /** Marks the start of a new prompt turn. */
   onPromptStart(sessionId: string): void {
     const state = this.stateOf(sessionId)
+    if (this.host.clearPreviousSpeed) this.hideSpeed(sessionId, state)
     state.sentAt = this.now()
     state.firstOutputAt = null
     state.firstToolAt = null
@@ -204,6 +206,26 @@ export class AcpMetrics {
       }
       this.readDuringTurn(sessionId, state)
     }
+  }
+
+  /** The counter arrived asynchronously. Use the original stream boundaries, excluding disk and tool waits. */
+  onMeasuredCall(
+    sessionId: string,
+    tokens: TokenTotals,
+    span: { sent: number; first: number | null; last: number | null; thought: boolean },
+  ): void {
+    const state = this.states.get(sessionId)
+    if (!state?.turn || span.last === null || span.first === null) return
+    this.emitMetrics(
+      sessionId,
+      tokens,
+      span.sent,
+      span.first,
+      span.last,
+      false,
+      hiddenTokens(tokens, span.thought),
+    )
+    this.recorded(state)
   }
 
   /** Records a single model step reported mid-turn (e.g. Qwen chunk usage or Goose message_usage). */
